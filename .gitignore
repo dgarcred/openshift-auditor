@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+informe-openshift-*.md
+.venv/
+venv/
+tmp/
+.pytest_cache/
