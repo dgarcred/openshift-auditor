@@ -96,7 +96,8 @@ def run_agent(model_name: str = MODEL):
             "content": "Audita este clúster de OpenShift 4.16 y devuélveme el análisis estructurado con los quick-wins y riesgos críticos de seguridad, resiliencia, recursos, rutas de red y RBAC.",
         }
     ]
-
+    print(f"Mensaje enviado a claude: {messages}")
+    exit(1)
     while True:
         resp = client.messages.create(
             model=model_name,
