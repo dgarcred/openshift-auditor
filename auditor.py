@@ -1,18 +1,22 @@
 """
-OpenShift Auditor v0.1 — Agente inteligente de auditoría para OpenShift 4.16+ / Kubernetes (solo lectura).
+OpenShift Auditor — Agente inteligente de auditoría para OpenShift 4.16+ / Kubernetes (solo lectura).
 
-Flujo Agéntico (inspirado en la arquitectura de Sophia):
-  1. Le damos al modelo (Claude) el objetivo de auditar el clúster y las herramientas read-only.
-  2. El modelo decide autónomamente qué herramienta invocar en cada paso.
-  3. Ejecutamos la herramienta en el clúster (o mock) y le devolvemos los datos estructurados.
-  4. Repite el loop hasta recopilar evidencia concluyente y emite el informe estructurado en JSON.
-  5. Parseamos y renderizamos un informe profesional en Markdown con recomendaciones DevOps.
+Flujo Agéntico:
+  1. Preflight: se verifica la conexión REAL con el clúster. Sin conectividad, se aborta (no hay modo mock).
+  2. Le damos al modelo (Claude) el objetivo de auditar el clúster y las herramientas read-only.
+  3. El modelo decide autónomamente qué herramienta invocar en cada paso.
+  4. Ejecutamos la herramienta contra el clúster y le devolvemos los datos estructurados.
+  5. Repite el loop hasta recopilar evidencia concluyente y emite el informe estructurado en JSON.
+  6. Parseamos y renderizamos un informe profesional en Markdown en la carpeta reports/.
 
 Uso:
-    python auditor.py                         # Ejecuta con el clúster activo o auto-fallback a mock
-    python auditor.py --mock                  # Fuerza el modo Mock de prueba (sin clúster)
-    python auditor.py --output mi-informe.md  # Guarda en archivo personalizado
+    python auditor.py                         # Audita el clúster activo (kubeconfig/in-cluster)
+    python auditor.py --output mi-informe.md  # Guarda en una ruta personalizada
     OPENSHIFT_AUDITOR_MODEL=claude-opus-4-8 python auditor.py
+
+Requisitos:
+    - Sesión activa contra el clúster: 'oc login ...' o KUBECONFIG apuntando al clúster.
+    - ANTHROPIC_API_KEY en el entorno o en un archivo .env.
 """
 
 import argparse
@@ -40,44 +44,56 @@ try:
 except ImportError:
     anthropic = None
 
-from tools import TOOLS, TOOL_FUNCS
+from tools import TOOLS, TOOL_FUNCS, preflight
 
 MODEL = os.environ.get("OPENSHIFT_AUDITOR_MODEL", "claude-sonnet-5")
 MAX_TOKENS = 4096
+REPORTS_DIR = "reports"
 
 SYSTEM = """Eres OpenShift Auditor, un Senior DevOps & SRE especializado en auditorías de clústeres OpenShift 4.16+ y Kubernetes de SOLO LECTURA.
 
-Tu objetivo: encontrar quick-wins y riesgos críticos de SEGURIDAD, RESILIENCIA (alta disponibilidad), EFICIENCIA/RECURSOS, EXPOSICIÓN DE REDES (Rutas TLS, NetworkPolicies) e HIGIENE DE RBAC.
+Tu objetivo: encontrar quick-wins y riesgos críticos en estos ejes:
+- SEGURIDAD de workloads (privilegios, root, capacidades, SA default).
+- REQUESTS/LIMITS: mala configuración (ausencia, request>limit, sin memory limit → OOM, CPU limit → throttling, ratios desproporcionados) y clase de QoS.
+- EFICIENCIA / RIGHT-SIZING: uso REAL (metrics.k8s.io) frente a requests para detectar recursos sobre e infra-aprovisionados.
+- EFICIENCIA DE NODOS WORKER: allocatable vs reservas (requests) vs carga real; sobrecompromiso, reservas desperdiciadas y nodos saturados o no planificables.
+- ALMACENAMIENTO: PVCs cerca de llenarse (% real vía kubelet), PVCs Pending/Lost, huérfanos y PVs Released/Failed.
+- RESILIENCIA / alta disponibilidad (réplicas, probes, PDBs).
+- EXPOSICIÓN DE REDES (Rutas TLS, NetworkPolicies) e HIGIENE DE RBAC.
 
-Tienes a tu disposición herramientas que leen el estado real de la infraestructura (ClusterOperators, Workloads, Pods, Quotas, Routes, RBAC). Úsalas para recopilar evidencia empírica antes de emitir cualquier conclusión.
+Tienes herramientas que leen el estado real de la infraestructura y su carga real. Úsalas de forma exhaustiva para recopilar evidencia empírica antes de emitir cualquier conclusión. Cubre todos los ejes relevantes: llama a get_cluster_overview y a las herramientas de auditoría que apliquen (audit_workload_security, audit_requests_limits, audit_resource_efficiency, audit_node_utilization, audit_storage_and_pvcs, audit_resilience_and_probes, audit_routes_and_networking, audit_rbac_hygiene).
 
 Reglas fundamentales:
-1. No inventes datos. Si una herramienta devuelve un error o advertencia, refléjalo con precisión.
-2. Basa cada hallazgo en evidencias concretas (nombres de namespaces, pods, deployments, routes, usuarios o configuraciones exactas).
-3. Prioriza por impacto real y criticidad para el negocio y la estabilidad del clúster (mejor 5-7 hallazgos de alto impacto bien explicados con remediación que una lista de 50 advertencias triviales).
+1. No inventes datos. Si una herramienta devuelve un error, una advertencia o una nota (p. ej. métricas no disponibles), refléjalo con precisión y no asumas valores.
+2. Basa cada hallazgo en evidencias concretas (nombres de namespaces, pods, deployments, nodos, PVCs, routes, usuarios o configuraciones y cifras exactas).
+3. Prioriza por impacto real y criticidad para el negocio y la estabilidad del clúster (mejor 5-8 hallazgos de alto impacto bien explicados con remediación que una lista de 50 advertencias triviales).
 4. En las recomendaciones, sé muy concreto: incluye cambios de manifiesto yaml o comandos de 'oc' / 'kubectl' cuando aporte valor DevOps.
 
 Cuando tengas suficiente evidencia, responde ÚNICAMENTE con un objeto JSON válido (sin bloques ```json ni texto adicional antes o después) con este esquema exacto:
 
 {
-  "resumen": "2-4 frases con la radiografía general del clúster, su estado de salud, estabilidad y postura de seguridad.",
+  "resumen": "2-4 frases con la radiografía general del clúster, su estado de salud, estabilidad, eficiencia y postura de seguridad.",
   "cluster_info": {
     "distribucion": "ej. OpenShift 4.16.8 / Kubernetes v1.29",
     "nodos_totales": 6,
     "nodos_listos": 6,
-    "operadores_degradados": 1
+    "operadores_degradados": 1,
+    "pvcs_en_riesgo": 0,
+    "nodos_sobrecomprometidos": 0
   },
   "hallazgos": [
     {
       "titulo": "string corto y descriptivo",
-      "categoria": "seguridad" | "resiliencia" | "recursos" | "redes" | "rbac",
+      "categoria": "seguridad" | "resiliencia" | "recursos" | "eficiencia" | "almacenamiento" | "redes" | "rbac",
       "severidad": "critica" | "alta" | "media" | "baja",
       "evidencia": "el dato concreto devuelto por las herramientas que lo sustenta",
       "recomendacion": "qué hacer de forma accionable (con comandos oc/kubectl si aplica)",
       "esfuerzo": "bajo" | "medio" | "alto"
     }
   ]
-}"""
+}
+
+Los campos pvcs_en_riesgo y nodos_sobrecomprometidos son opcionales: inclúyelos solo si las herramientas de almacenamiento y de nodos aportan esa cifra."""
 
 
 def run_agent(model_name: str = MODEL):
@@ -89,15 +105,30 @@ def run_agent(model_name: str = MODEL):
     if not api_key:
         sys.exit("Error: Falta la variable de entorno ANTHROPIC_API_KEY. Configúrala en tu archivo .env o expórtala.")
 
+    # Preflight: conexión REAL obligatoria con el clúster (sin modo mock, fail-fast).
+    try:
+        info = preflight()
+        print(
+            f"✔ Conectado al clúster · Kubernetes {info.get('kubernetes_version', 'N/A')} "
+            f"({info.get('platform', 'N/A')})",
+            file=sys.stderr,
+        )
+    except RuntimeError as exc:
+        sys.exit(f"Error de conexión al clúster: {exc}")
+
     client = anthropic.Anthropic()
     messages = [
         {
             "role": "user",
-            "content": "Audita este clúster de OpenShift 4.16 y devuélveme el análisis estructurado con los quick-wins y riesgos críticos de seguridad, resiliencia, recursos, rutas de red y RBAC.",
+            "content": (
+                "Audita este clúster de OpenShift 4.16 de forma exhaustiva y devuélveme el análisis "
+                "estructurado con los quick-wins y riesgos críticos de seguridad, configuración de "
+                "requests/limits, eficiencia y right-sizing de recursos, eficiencia de nodos worker, "
+                "almacenamiento/PVCs, resiliencia, rutas de red y RBAC."
+            ),
         }
     ]
-    print(f"Mensaje enviado a claude: {messages}")
-    exit(1)
+
     while True:
         resp = client.messages.create(
             model=model_name,
@@ -179,8 +210,8 @@ def render_markdown(data: dict) -> str:
             counts[sev] += 1
 
     lines = [
-        "# Informe de Auditoría OpenShift — OpenShift Auditor v0.1",
-        f"_Generado: {now_str} | Modo: {'Simulado / Mock' if os.environ.get('MOCK_CLUSTER') == 'true' else 'Clúster Activo'}_",
+        "# Informe de Auditoría OpenShift — OpenShift Auditor",
+        f"_Generado: {now_str} | Modo: Clúster Activo (solo lectura)_",
         "",
         "## 1. Estado y Metadatos del Clúster",
         "",
@@ -189,6 +220,15 @@ def render_markdown(data: dict) -> str:
         f"| **Distribución / Versión** | {cluster_info.get('distribucion', 'OpenShift 4.16')} |",
         f"| **Nodos (Totales / Ready)** | {cluster_info.get('nodos_totales', '-')} / {cluster_info.get('nodos_listos', '-')} |",
         f"| **Operadores Degradados** | {cluster_info.get('operadores_degradados', 0)} |",
+    ]
+
+    # Filas opcionales (solo si el modelo las aporta desde las herramientas nuevas)
+    if "pvcs_en_riesgo" in cluster_info:
+        lines.append(f"| **PVCs en Riesgo (≥75% llenado)** | {cluster_info.get('pvcs_en_riesgo')} |")
+    if "nodos_sobrecomprometidos" in cluster_info:
+        lines.append(f"| **Nodos Sobrecomprometidos** | {cluster_info.get('nodos_sobrecomprometidos')} |")
+
+    lines += [
         f"| **Hallazgos Totales** | {len(hallazgos_sorted)} (🔴 {counts['critica']} Críticos, 🟠 {counts['alta']} Altos, 🟡 {counts['media']} Medios, 🔵 {counts['baja']} Bajos) |",
         "",
         "## 2. Resumen Ejecutivo",
@@ -228,6 +268,9 @@ def render_markdown(data: dict) -> str:
     lines += [
         "## 4. Próximos Pasos (Roadmap)",
         "- [ ] Remediar los hallazgos con severidad **CRÍTICA** y **ALTA**.",
+        "- [ ] Ajustar **requests/limits** y **right-sizing** de los workloads sobre e infra-aprovisionados.",
+        "- [ ] Recompactar reservas en nodos worker con capacidad desperdiciada y ampliar los saturados.",
+        "- [ ] Vigilar y ampliar los **PVCs** cercanos a saturación; limpiar PVCs huérfanos y PVs Released/Failed.",
         "- [ ] Integrar políticas de **Pod Security Admission (PSA)** y revisar Security Context Constraints (SCC).",
         "- [ ] Configurar **NetworkPolicies** por defecto en namespaces de aplicaciones.",
         "- [ ] Automatizar auditorías continuas con el pipeline CI/CD o CronJob en el clúster.",
@@ -239,16 +282,11 @@ def render_markdown(data: dict) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="OpenShift Auditor — Agente IA de auditoría para OpenShift 4.16")
-    parser.add_argument("--mock", action="store_true", help="Fuerza la ejecución con datos mockeados de OpenShift 4.16")
     parser.add_argument("--model", type=str, default=MODEL, help="Modelo LLM de Anthropic a utilizar")
     parser.add_argument("--output", type=str, default=None, help="Ruta de guardado personalizada del informe en Markdown")
     args = parser.parse_args()
 
-    if args.mock:
-        os.environ["MOCK_CLUSTER"] = "true"
-
-    mode_label = "MOCK SIMULADO (OpenShift 4.16)" if os.environ.get("MOCK_CLUSTER") == "true" else "CLÚSTER ACTIVO"
-    print(f"OpenShift Auditor v0.1 · Modelo={args.model} · Modo={mode_label}...\n", file=sys.stderr)
+    print(f"OpenShift Auditor · Modelo={args.model} · Modo=CLÚSTER ACTIVO (solo lectura)...\n", file=sys.stderr)
 
     final_text = run_agent(model_name=args.model)
     data = parse_report(final_text)
@@ -259,7 +297,16 @@ def main():
         return
 
     report = render_markdown(data)
-    filename = args.output or f"informe-openshift-{datetime.now().strftime('%Y%m%d-%H%M')}.md"
+
+    if args.output:
+        filename = args.output
+        parent = os.path.dirname(filename)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    else:
+        os.makedirs(REPORTS_DIR, exist_ok=True)
+        filename = os.path.join(REPORTS_DIR, f"informe-openshift-{datetime.now().strftime('%Y%m%d-%H%M')}.md")
+
     with open(filename, "w", encoding="utf-8") as fh:
         fh.write(report)
 
