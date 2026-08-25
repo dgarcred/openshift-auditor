@@ -1,7 +1,7 @@
 """
-OpenShift Auditor — Agente inteligente de auditoría para OpenShift 4.16+ / Kubernetes (solo lectura).
+OpenShift Auditor v0.2 — Agente inteligente de auditoría para OpenShift 4.16+ / Kubernetes (solo lectura).
 
-Flujo Agéntico:
+Flujo Agéntico (inspirado en la arquitectura de Sophia):
   1. Preflight: se verifica la conexión REAL con el clúster. Sin conectividad, se aborta (no hay modo mock).
   2. Le damos al modelo (Claude) el objetivo de auditar el clúster y las herramientas read-only.
   3. El modelo decide autónomamente qué herramienta invocar en cada paso.
@@ -210,7 +210,7 @@ def render_markdown(data: dict) -> str:
             counts[sev] += 1
 
     lines = [
-        "# Informe de Auditoría OpenShift — OpenShift Auditor",
+        "# Informe de Auditoría OpenShift — OpenShift Auditor v0.2",
         f"_Generado: {now_str} | Modo: Clúster Activo (solo lectura)_",
         "",
         "## 1. Estado y Metadatos del Clúster",
@@ -286,7 +286,7 @@ def main():
     parser.add_argument("--output", type=str, default=None, help="Ruta de guardado personalizada del informe en Markdown")
     args = parser.parse_args()
 
-    print(f"OpenShift Auditor · Modelo={args.model} · Modo=CLÚSTER ACTIVO (solo lectura)...\n", file=sys.stderr)
+    print(f"OpenShift Auditor v0.2 · Modelo={args.model} · Modo=CLÚSTER ACTIVO (solo lectura)...\n", file=sys.stderr)
 
     final_text = run_agent(model_name=args.model)
     data = parse_report(final_text)

@@ -1,5 +1,5 @@
 """
-OpenShift Auditor — Herramientas read-only de OpenShift 4.16+ / Kubernetes.
+OpenShift Auditor v0.2 — Herramientas read-only de OpenShift 4.16+ / Kubernetes.
 
 Cada función es una "tool" que el agente LLM puede invocar durante la auditoría.
 REGLA DE ORO (Blast-radius Cero): Todas las herramientas son estrictamente de SOLO LECTURA.

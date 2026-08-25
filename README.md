@@ -1,4 +1,4 @@
-# OpenShift Auditor — Agente Auditor de OpenShift 4.16+ (Read-Only) - OpenShift Auditor v0.2
+# OpenShift Auditor v0.2 — Agente Auditor de OpenShift 4.16+ (Read-Only)
 
 Agente inteligente de auditoría para **Red Hat OpenShift 4.16+** (y Kubernetes). Diseñado bajo la arquitectura agéntica de **Sophia**, se conecta a tu clúster de OpenShift, **solo lee**, y devuelve un informe estructurado en Markdown con _quick-wins_ y riesgos críticos de seguridad, configuración de requests/limits, eficiencia y right-sizing de recursos, eficiencia de nodos worker, almacenamiento/PVCs, resiliencia, exposición de rutas y RBAC.
 
@@ -125,7 +125,7 @@ Verás en `stderr` la confirmación del preflight (versión del clúster) y las 
 El agente emite un informe estructurado como este:
 
 ```markdown
-# Informe de Auditoría OpenShift — OpenShift Auditor
+# Informe de Auditoría OpenShift — OpenShift Auditor v0.2
 _Generado: 2026-08-24 13:00 | Modo: Clúster Activo (solo lectura)_
 
 ## 1. Estado y Metadatos del Clúster
@@ -147,6 +147,58 @@ El clúster presenta estabilidad a nivel de nodos, pero requiere atención inmed
 - **Evidencia detectada:** PVC `elasticsearch-data` en `logging` al 92% (46 GiB de 50 GiB).
 - **Recomendación DevOps:** Ampliar el PVC (`oc patch pvc ... -p '{"spec":{"resources":{"requests":{"storage":"80Gi"}}}}'`) si la StorageClass permite expansión, o rotar/retener menos índices.
 ```
+
+---
+
+## Ejecución con Podman (contenedor efímero, sin dependencias en el bastión)
+
+Pensado para lanzarlo desde un **bastión RHEL** sin instalar nada de Python en el host: todas las dependencias viven dentro de la imagen. Cada ejecución lanza el auditor, escribe el informe en `reports/` y el contenedor se elimina al terminar.
+
+**Requisitos en el bastión:** `podman` (≥ 4.0) y una sesión activa `oc login`. No hace falta Python ni `pip`.
+
+```bash
+cd openshift-auditor
+
+# 1. Construir la imagen (descarga base UBI9 + deps Python DENTRO de la imagen)
+make build           # equivale a: podman build -t openshift-auditor:0.2 -f Dockerfile .
+
+# 2. Autenticarte contra el clúster (si no lo estás ya)
+oc login https://api.tu-cluster:6443 --token=...
+
+# 3. Exportar la API key (o ponerla en .env)
+export ANTHROPIC_API_KEY=sk-ant-...
+
+# 4. Lanzar la auditoría efímera → informe en ./reports/
+make run
+#   con argumentos: make run ARGS="--model claude-opus-4-8"
+```
+
+El wrapper `run-auditor.sh` resuelve por ti los puntos delicados de un bastión RHEL:
+
+- **Reutiliza tu `oc login`** copiando el kubeconfig a un fichero temporal, para **no reetiquetar con SELinux tu `~/.kube/config` original** (que rompería el `oc` del propio bastión). El temporal se borra al terminar.
+- **SELinux (`:Z`)** en los volúmenes: imprescindible con enforcing para poder escribir en `reports/`.
+- **Permisos limpios**: en Podman *rootless*, el contenedor corre con `--user 0`, que mapea a **tu** usuario del host (sin privilegios reales), de modo que el informe queda con tu propiedad, legible y borrable sin `sudo`.
+- **Proxy corporativo**: propaga `HTTP(S)_PROXY` / `NO_PROXY` si están definidos, necesario para alcanzar `api.anthropic.com` desde una red aislada. Asegúrate de que el dominio del API server del clúster esté en `NO_PROXY`.
+
+### Invocación manual equivalente (sin el wrapper)
+
+```bash
+podman run --rm \
+  --user 0 \
+  -e ANTHROPIC_API_KEY \
+  -e HTTPS_PROXY -e NO_PROXY \
+  -e KUBECONFIG=/opt/app-root/src/.kube/config \
+  -v "$HOME/.kube/config:/opt/app-root/src/.kube/config:ro,Z" \
+  -v "$PWD/reports:/opt/app-root/src/reports:Z" \
+  openshift-auditor:0.2
+```
+
+> **Notas de entorno cerrado:**
+> - Si el bastión usa un **registry interno** (Quay/Artifactory), reetiqueta la base en el `Dockerfile` (`FROM tu-registry.interno/ubi9/python-312:latest`) o construye con `--build-arg`.
+> - Si usa un **mirror de PyPI** (Nexus/Artifactory), añade `--index-url` al `pip install` del `Dockerfile` o monta un `pip.conf`.
+> - Para **reproducibilidad**, fija la base por digest (`FROM ...ubi9/python-312@sha256:...`).
+> - Si hay problemas de DNS/red para llegar al API server, prueba a añadir `--network=host` al `podman run`.
+> - El informe se guarda en el `reports/` del bastión (volumen montado); usa la ruta por defecto o, si pasas `--output`, apúntala dentro de `reports/` para que persista tras morir el contenedor.
 
 ---
 

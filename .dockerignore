@@ -1,0 +1,26 @@
+# Secretos y entorno — NUNCA dentro de la imagen
+.env
+.env.*
+
+# Control de versiones
+.git
+.gitignore
+
+# Entornos virtuales y cachés locales
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+
+# Informes generados (se montan como volumen en runtime; no van en la imagen)
+reports/
+
+# Documentación y andamiaje de contenedor (no se necesita en runtime)
+README.md
+implementation_plan.md
+walkthrough.md
+Dockerfile
+.dockerignore
+run-auditor.sh
+Makefile
