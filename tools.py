@@ -147,6 +147,7 @@ def _pct(part: float, whole: float) -> float:
 # CLIENTES DE LA API (conexión en vivo, cacheada; sin fallback a mock)
 # --------------------------------------------------------------------------- #
 _CLIENTS_CACHE = None
+_TLS_VERIFY = True  # se actualiza al cargar el kubeconfig; False si insecure-skip-tls-verify
 
 
 def _get_k8s_clients():
@@ -156,7 +157,7 @@ def _get_k8s_clients():
     no está instalada, si no hay kubeconfig/in-cluster config válida, o si el API server
     no es alcanzable. NUNCA devuelve datos simulados.
     """
-    global _CLIENTS_CACHE
+    global _CLIENTS_CACHE, _TLS_VERIFY
     if _CLIENTS_CACHE is not None:
         return _CLIENTS_CACHE
 
@@ -186,6 +187,17 @@ def _get_k8s_clients():
             "(kubeconfig / in-cluster). Autentícate con 'oc login' o define KUBECONFIG. "
             f"Detalle: {exc}"
         ) from exc
+
+    # Si el kubeconfig usa insecure-skip-tls-verify (habitual cuando el contenedor no
+    # incluye la CA del clúster), la librería HTTP emite un InsecureRequestWarning por
+    # CADA llamada, inundando la salida. Lo silenciamos una vez y registramos el estado
+    # para avisar de forma agregada (el aviso se emite una sola vez en el arranque).
+    try:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        _TLS_VERIFY = bool(client.Configuration.get_default_copy().verify_ssl)
+    except Exception:
+        pass
 
     clients = {
         "core": client.CoreV1Api(),
@@ -218,7 +230,7 @@ def preflight() -> dict:
     (versión de Kubernetes y plataforma). Propaga RuntimeError si no hay conectividad real.
     """
     clients = _get_k8s_clients()
-    info = {"kubernetes_version": "N/A", "platform": "N/A"}
+    info = {"kubernetes_version": "N/A", "platform": "N/A", "tls_verify": _TLS_VERIFY}
     try:
         code = clients["version"].get_code()
         info["kubernetes_version"] = f"{code.major}.{code.minor} ({code.git_version})"

@@ -193,6 +193,20 @@ podman run --rm \
   openshift-auditor:0.2
 ```
 
+### Variables de entorno útiles
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | — | Clave de API de Anthropic (obligatoria). |
+| `OPENSHIFT_AUDITOR_MODEL` | `claude-sonnet-5` | Modelo LLM a utilizar. |
+| `OPENSHIFT_AUDITOR_MAX_TOKENS` | `8192` | Máximo de tokens de salida. **Súbelo (p. ej. `16384`) en clústeres grandes** si el informe se trunca. |
+| `KUBECONFIG` / `KUBE_CONTEXT` | `~/.kube/config` | Sesión y contexto contra el clúster. |
+| `HTTP(S)_PROXY` / `NO_PROXY` | — | Proxy corporativo para alcanzar `api.anthropic.com`. |
+
+> **Sobre los avisos durante la ejecución:**
+> - `WARN[...] Failed to mount subscriptions ... redhat.repo: permission denied` proviene de **Podman**, no del auditor. Es inofensivo: la imagen instala desde PyPI, no necesita las suscripciones RHEL del host. Puedes ignorarlo.
+> - Si tu kubeconfig usa `insecure-skip-tls-verify` (habitual cuando el contenedor no tiene la CA del clúster), el auditor **silencia** el `InsecureRequestWarning` por llamada y emite un único aviso al arrancar. Para verificación TLS completa, incluye la CA del clúster en el kubeconfig.
+
 > **Notas de entorno cerrado:**
 > - Si el bastión usa un **registry interno** (Quay/Artifactory), reetiqueta la base en el `Dockerfile` (`FROM tu-registry.interno/ubi9/python-312:latest`) o construye con `--build-arg`.
 > - Si usa un **mirror de PyPI** (Nexus/Artifactory), añade `--index-url` al `pip install` del `Dockerfile` o monta un `pip.conf`.

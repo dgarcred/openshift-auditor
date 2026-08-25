@@ -47,7 +47,9 @@ except ImportError:
 from tools import TOOLS, TOOL_FUNCS, preflight
 
 MODEL = os.environ.get("OPENSHIFT_AUDITOR_MODEL", "claude-sonnet-5")
-MAX_TOKENS = 4096
+# 4096 se quedaba corto en clústeres grandes: el JSON final se truncaba y no parseaba.
+# 8192 da holgura; ajustable por si el modelo o el clúster lo requieren.
+MAX_TOKENS = int(os.environ.get("OPENSHIFT_AUDITOR_MAX_TOKENS", "8192"))
 REPORTS_DIR = "reports"
 
 SYSTEM = """Eres OpenShift Auditor, un Senior DevOps & SRE especializado en auditorías de clústeres OpenShift 4.16+ y Kubernetes de SOLO LECTURA.
@@ -66,10 +68,10 @@ Tienes herramientas que leen el estado real de la infraestructura y su carga rea
 Reglas fundamentales:
 1. No inventes datos. Si una herramienta devuelve un error, una advertencia o una nota (p. ej. métricas no disponibles), refléjalo con precisión y no asumas valores.
 2. Basa cada hallazgo en evidencias concretas (nombres de namespaces, pods, deployments, nodos, PVCs, routes, usuarios o configuraciones y cifras exactas).
-3. Prioriza por impacto real y criticidad para el negocio y la estabilidad del clúster (mejor 5-8 hallazgos de alto impacto bien explicados con remediación que una lista de 50 advertencias triviales).
-4. En las recomendaciones, sé muy concreto: incluye cambios de manifiesto yaml o comandos de 'oc' / 'kubectl' cuando aporte valor DevOps.
+3. Prioriza por impacto real y criticidad. Emite COMO MÁXIMO 8 hallazgos, los de mayor impacto (mejor 8 bien explicados que 50 triviales). En clústeres grandes, agrupa problemas del mismo tipo en un único hallazgo (p. ej. "múltiples workloads sin securityContext") citando 2-3 ejemplos representativos en la evidencia, en lugar de un hallazgo por objeto.
+4. Sé CONCISO para no exceder el límite de tokens: 'resumen' en 2-4 frases; 'evidencia' y 'recomendacion' en 1-3 frases cada una. En las recomendaciones incluye el comando 'oc'/'kubectl' o el fragmento yaml clave, sin extenderte.
 
-Cuando tengas suficiente evidencia, responde ÚNICAMENTE con un objeto JSON válido (sin bloques ```json ni texto adicional antes o después) con este esquema exacto:
+Cuando tengas suficiente evidencia, responde ÚNICAMENTE con un objeto JSON válido (sin bloques de código markdown ni texto adicional antes o después) con este esquema exacto:
 
 {
   "resumen": "2-4 frases con la radiografía general del clúster, su estado de salud, estabilidad, eficiencia y postura de seguridad.",
@@ -113,6 +115,13 @@ def run_agent(model_name: str = MODEL):
             f"({info.get('platform', 'N/A')})",
             file=sys.stderr,
         )
+        if not info.get("tls_verify", True):
+            print(
+                "⚠ Verificación TLS del API server DESACTIVADA (insecure-skip-tls-verify en el "
+                "kubeconfig). Se silencian los avisos por llamada; para verificar TLS, incluye la "
+                "CA del clúster en el kubeconfig.",
+                file=sys.stderr,
+            )
     except RuntimeError as exc:
         sys.exit(f"Error de conexión al clúster: {exc}")
 
@@ -169,12 +178,25 @@ def run_agent(model_name: str = MODEL):
             messages.append({"role": "user", "content": tool_results})
             continue
 
-        # stop_reason == "end_turn": El agente completó su auditoría
+        # La respuesta se truncó por el límite de tokens: el JSON quedará incompleto.
+        if resp.stop_reason == "max_tokens":
+            print(
+                f"⚠ La respuesta del modelo se truncó por el límite de tokens (MAX_TOKENS={MAX_TOKENS}). "
+                "El informe puede quedar incompleto. Sube OPENSHIFT_AUDITOR_MAX_TOKENS "
+                "(p. ej. 16384) o reduce el alcance de la auditoría.",
+                file=sys.stderr,
+            )
+
+        # stop_reason == "end_turn" (o max_tokens): el agente terminó su salida.
         return "".join(b.text for b in resp.content if b.type == "text")
 
 
 def parse_report(text: str):
-    """Limpia fences de código markdown y parsea el JSON emitido por el modelo."""
+    """
+    Parsea el JSON emitido por el modelo, tolerando fences de markdown y cualquier
+    preámbulo/postámbulo. Si el parseo directo falla, intenta extraer el objeto JSON
+    entre la primera '{' y la última '}'.
+    """
     if not text:
         return None
     cleaned = text.strip()
@@ -189,7 +211,17 @@ def parse_report(text: str):
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        return None
+        pass
+
+    # Fallback: aislar el objeto JSON más externo (descarta texto alrededor).
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(cleaned[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 def render_markdown(data: dict) -> str:
@@ -292,7 +324,17 @@ def main():
     data = parse_report(final_text)
 
     if data is None:
-        print("\n⚠ No se pudo parsear la respuesta como JSON estructurado. Respuesta cruda:\n", file=sys.stderr)
+        # No perdemos el análisis: guardamos la respuesta cruda en reports/ para revisión.
+        os.makedirs(REPORTS_DIR, exist_ok=True)
+        raw_path = os.path.join(REPORTS_DIR, f"informe-openshift-{datetime.now().strftime('%Y%m%d-%H%M')}-RAW.txt")
+        with open(raw_path, "w", encoding="utf-8") as fh:
+            fh.write(final_text or "")
+        print(
+            "\n⚠ No se pudo parsear la respuesta como JSON estructurado "
+            "(posible truncamiento: sube OPENSHIFT_AUDITOR_MAX_TOKENS).\n"
+            f"   Respuesta cruda guardada en: {raw_path}",
+            file=sys.stderr,
+        )
         print(final_text)
         return
 
